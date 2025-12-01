@@ -4,8 +4,14 @@
 
 ## 准备工作
 
-1. 登陆 https://joy-inside.jd.com 可在“我的”获取 AccessKey ID 和 AccessKey Secret。
+1. 登陆 https://joy-inside.jd.com 可在"我的"获取 AccessKey ID 和 AccessKey Secret。
 2. 在[config.py](config.py)中，设置应用及设备信息。
+
+## 文档
+
+| 文档                                         | 说明                           |
+| -------------------------------------------- | ------------------------------ |
+| [语音对话接入指南](docs/voice_chat_guide.md) | WebSocket 语音对话详细接入文档 |
 
 ## 示例代码
 
