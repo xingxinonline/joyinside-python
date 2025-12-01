@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 
 """
-自由对话模式示例 - 支持 VAD 自动语音活动检测
+自由对话模式示例 - 支持 VAD 自动语音活动检测 (OPUS 格式)
 
 与手动模式不同，自由对话模式：
 1. 云端支持 VAD（语音活动检测）+ ASR，无需手动控制录音开始/结束
 2. 收到 CALL_AGENT_INTERRUPTED 事件时自动打断播放
 3. 需要设备端支持 AEC（回声消除）以获得更好体验
+
+音频格式：OPUS
+- 上行：OPUS 编码，16kHz，单声道，60ms 帧
+- 下行：OPUS 编码，16kHz，单声道，60ms 帧
+- OPUS 格式相比 PCM 大幅减少带宽占用
 
 参考API文档：https://joyinside.jdcloud.com/docs/#/zh-cn/realtimeVoiceChat/voiceChat
 
@@ -25,12 +30,65 @@ import sys
 import os
 import time
 import base64
+import platform
 import pyaudio
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 获取项目根目录
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(PROJECT_ROOT)
+
+# 加载本地 libopus 库（在导入 opuslib 之前）
+def load_opus_library():
+    """加载本地 opus 动态库"""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    
+    # 确定架构
+    if machine in ('x86_64', 'amd64', 'x64'):
+        arch = 'x64'
+    elif machine in ('aarch64', 'arm64'):
+        arch = 'arm64'
+    else:
+        arch = 'x64'  # 默认
+    
+    # 确定库路径
+    if system == 'windows':
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'win', arch, 'opus.dll')
+    elif system == 'darwin':
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'mac', arch, 'libopus.dylib')
+    else:  # linux
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'linux', arch, 'libopus.so')
+    
+    if os.path.exists(lib_path):
+        # 将库所在目录添加到系统路径
+        lib_dir = os.path.dirname(lib_path)
+        if system == 'windows':
+            os.environ['PATH'] = lib_dir + os.pathsep + os.environ.get('PATH', '')
+            # Windows 还需要添加到 DLL 搜索路径
+            if hasattr(os, 'add_dll_directory'):
+                os.add_dll_directory(lib_dir)
+        else:
+            os.environ['LD_LIBRARY_PATH'] = lib_dir + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')
+        return lib_path
+    return None
+
+# 加载 opus 库
+opus_lib_path = load_opus_library()
+if opus_lib_path:
+    print(f"✅ 已加载 opus 库: {opus_lib_path}")
+
+# OPUS 编解码支持
+HAS_OPUS = False
+try:
+    import opuslib
+    HAS_OPUS = True
+    print("✅ OPUS 编解码库初始化成功")
+except Exception as e:
+    print(f"⚠️ OPUS 库加载失败: {e}")
+    print("💡 将使用 PCM 格式")
 from auth_token_demo import get_token
 from config import BOT_ID
-from joy_inside_py.api_config import URL_VOICE_CHAT, BYTES_PER_FRAME, FRAME_MS
+from joy_inside_py.api_config import URL_VOICE_CHAT
 from joy_inside_py.event_handler import ping
 from joy_inside_py.audio_player import get_audio_player
 from joy_inside_py.audio_recorder import get_audio_recorder
@@ -47,13 +105,21 @@ except ImportError:
 SAMPLE_RATE = 16000  # 采样率
 CHANNELS = 1         # 单声道
 FORMAT = pyaudio.paInt16  # 16位
-CHUNK_SIZE = int(SAMPLE_RATE * FRAME_MS / 1000)  # 每帧采样点数
+FRAME_MS = 60        # 帧时长 60ms
+CHUNK_SIZE = int(SAMPLE_RATE * FRAME_MS / 1000)  # 每帧采样点数 (60ms = 960 samples)
+
+# 音频编码格式：优先使用 OPUS，不可用时回退到 PCM
+AUDIO_CODEC = "opus" if HAS_OPUS else "pcm"
+
+# 音频录制开关：是否录制 TTS 音频到本地文件（默认关闭）
+ENABLE_AUDIO_RECORDING = False
 
 
 class ContinuousMicrophone:
     """
     持续录音麦克风 - 用于自由对话模式
     始终保持录音状态，实时流式发送音频数据
+    支持 OPUS（优先）和 PCM 格式
     """
     
     def __init__(self):
@@ -66,6 +132,15 @@ class ContinuousMicrophone:
         self._running = False
         self._muted = False  # 静音状态
         self._lock = threading.Lock()
+        
+        # OPUS 编码器 (仅在 OPUS 可用时初始化)
+        self.opus_encoder = None
+        if HAS_OPUS:
+            try:
+                self.opus_encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
+                logger.info("[MIC] OPUS 编码器已初始化")
+            except Exception as e:
+                logger.error("[MIC] OPUS 编码器初始化失败: %s", str(e))
         
     def start(self, ws, uid):
         """开始持续录音"""
@@ -132,17 +207,26 @@ class ContinuousMicrophone:
         return self._muted
         
     def _send_audio_loop(self):
-        """持续录音并发送音频数据"""
+        """持续录音并发送音频数据（支持 PCM 和 OPUS）"""
         frame_duration = FRAME_MS / 1000.0  # 帧时长（秒）
         
         while self._running:
             try:
                 if self.stream and self.stream.is_active():
-                    # 读取音频数据
-                    data = self.stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                    # 读取音频数据 (PCM)
+                    pcm_data = self.stream.read(CHUNK_SIZE, exception_on_overflow=False)
                     
-                    if data and self.ws and not self._muted:
-                        self._send_audio_frame(data)
+                    if pcm_data and self.ws and not self._muted:
+                        # 根据配置选择编码方式
+                        if AUDIO_CODEC == "opus" and self.opus_encoder:
+                            try:
+                                opus_data = self.opus_encoder.encode(pcm_data, CHUNK_SIZE)
+                                self._send_audio_frame(opus_data)
+                            except Exception as e:
+                                logger.error("[MIC] OPUS 编码失败: %s", str(e))
+                        else:
+                            # 使用 PCM 格式
+                            self._send_audio_frame(pcm_data)
                         
                     # 控制发送间隔，与音频时长一致
                     time.sleep(frame_duration * 0.8)  # 稍快一点，避免累积延迟
@@ -213,8 +297,12 @@ class FreeVoiceChatHandler:
         # 初始化持续录音麦克风
         self.microphone = ContinuousMicrophone()
         
-        # 初始化音频录制器
-        self.audio_recorder = get_audio_recorder("recorded_audio")
+        # 初始化音频录制器（根据开关控制）
+        if ENABLE_AUDIO_RECORDING:
+            self.audio_recorder = get_audio_recorder("recorded_audio")
+            logger.info("[RECORDER] 📼 音频录制已启用")
+        else:
+            self.audio_recorder = None
         
         # 注意：自由对话模式不需要 needManualCall 参数（默认就是自由对话模式）
         ws_url = "%s?botId=%s&sessionId=%s&requestId=%s" % (
@@ -257,7 +345,31 @@ class FreeVoiceChatHandler:
         logger.info("=" * 60)
         
     def _send_audio_config(self, ws):
-        """发送音频配置，设置输出为 PCM 格式"""
+        """发送音频配置，根据 AUDIO_CODEC 设置上下行格式"""
+        if AUDIO_CODEC == "opus":
+            input_config = {
+                "codec": "opus",
+                "sampleRate": "16000",
+                "frameSize": str(CHUNK_SIZE * 2)  # opus 帧字节数 (samples * 2 bytes)
+            }
+            output_config = {
+                "codec": "opus",
+                "sampleRate": "16000",
+                "frameSizeMs": "60"
+            }
+            config_desc = "OPUS/16kHz/60ms"
+        else:
+            input_config = {
+                "codec": "pcm",
+                "sampleRate": "16000"
+            }
+            output_config = {
+                "codec": "pcm",
+                "sampleRate": "16000",
+                "frameSizeMs": "60"
+            }
+            config_desc = "PCM/16kHz/60ms"
+            
         config = {
             "mid": str(uuid.uuid4()),
             "contentType": "EVENT",
@@ -267,15 +379,8 @@ class FreeVoiceChatHandler:
                 "eventData": {
                     "audio": {
                         "binary": False,
-                        "input": {
-                            "codec": "pcm",
-                            "sampleRate": "16000"
-                        },
-                        "output": {
-                            "codec": "pcm",
-                            "sampleRate": "16000",
-                            "frameSizeMs": "60"
-                        },
+                        "input": input_config,
+                        "output": output_config,
                         "timbre": {
                             "voiceSpeed": 1.0,
                             "voiceVolume": 1.0
@@ -285,7 +390,7 @@ class FreeVoiceChatHandler:
             }
         }
         ws.send(json.dumps(config))
-        logger.info("[CONFIG] 📤 已发送音频配置: 输入=PCM/16kHz, 输出=PCM/16kHz/60ms")
+        logger.info("[CONFIG] 📤 已发送音频配置: 输入=%s, 输出=%s", config_desc, config_desc)
         
     def _start_keyboard_listener(self):
         """启动键盘监听"""

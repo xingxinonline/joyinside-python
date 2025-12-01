@@ -2,6 +2,7 @@
 """
 麦克风录音模块
 支持按键控制录音，实时流式发送音频数据
+支持 PCM 和 OPUS 编码格式
 """
 
 import base64
@@ -11,10 +12,53 @@ import uuid
 import pyaudio
 import sys
 import os
+import platform
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from joy_inside_py.api_config import BYTES_PER_FRAME, FRAME_MS
 from util.logger import logger
+
+# 加载本地 libopus 库
+def _load_opus_library():
+    """加载本地 opus 动态库"""
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    
+    if machine in ('x86_64', 'amd64', 'x64'):
+        arch = 'x64'
+    elif machine in ('aarch64', 'arm64'):
+        arch = 'arm64'
+    else:
+        arch = 'x64'
+    
+    if system == 'windows':
+        lib_path = os.path.join(project_root, 'libs', 'libopus', 'win', arch, 'opus.dll')
+    elif system == 'darwin':
+        lib_path = os.path.join(project_root, 'libs', 'libopus', 'mac', arch, 'libopus.dylib')
+    else:
+        lib_path = os.path.join(project_root, 'libs', 'libopus', 'linux', arch, 'libopus.so')
+    
+    if os.path.exists(lib_path):
+        lib_dir = os.path.dirname(lib_path)
+        if system == 'windows':
+            os.environ['PATH'] = lib_dir + os.pathsep + os.environ.get('PATH', '')
+            if hasattr(os, 'add_dll_directory'):
+                os.add_dll_directory(lib_dir)
+        else:
+            os.environ['LD_LIBRARY_PATH'] = lib_dir + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')
+        return True
+    return False
+
+_load_opus_library()
+
+# 尝试导入 opuslib 用于 OPUS 编码
+try:
+    import opuslib
+    HAS_OPUS = True
+except ImportError:
+    HAS_OPUS = False
+    logger.warning("opuslib 未安装或 opus 库不可用，将使用 PCM 格式")
 
 # 音频参数 (与API要求一致)
 SAMPLE_RATE = 16000  # 采样率
@@ -24,7 +68,7 @@ CHUNK_SIZE = int(SAMPLE_RATE * FRAME_MS / 1000)  # 每帧采样点数
 
 
 class Microphone:
-    """麦克风录音类"""
+    """麦克风录音类，支持 PCM 和 OPUS 编码"""
     
     def __init__(self):
         self.audio = None
@@ -37,15 +81,43 @@ class Microphone:
         self._lock = threading.Lock()
         self._running = False
         
-    def start(self, ws, uid):
-        """初始化麦克风"""
+        # 音频编码格式
+        self.audio_codec = "pcm"
+        
+        # OPUS 编码器
+        self.opus_encoder = None
+        
+    def start(self, ws, uid, audio_codec="pcm"):
+        """初始化麦克风
+        
+        Args:
+            ws: WebSocket 连接
+            uid: 用户ID
+            audio_codec: 音频编码格式，支持 'pcm' 或 'opus'
+        """
         self.ws = ws
         self.uid = uid
         self._running = True
+        self.audio_codec = audio_codec
         
         try:
             self.audio = pyaudio.PyAudio()
-            logger.info("[MIC] 🎙️ 麦克风已初始化")
+            
+            # 初始化 OPUS 编码器
+            if audio_codec == "opus" and HAS_OPUS:
+                try:
+                    self.opus_encoder = opuslib.Encoder(SAMPLE_RATE, CHANNELS, opuslib.APPLICATION_VOIP)
+                    logger.info("[MIC] 🎙️ 麦克风已初始化 (OPUS 编码)")
+                except Exception as e:
+                    logger.error("[MIC] OPUS 编码器初始化失败: %s，回退到 PCM", str(e))
+                    self.audio_codec = "pcm"
+                    logger.info("[MIC] 🎙️ 麦克风已初始化 (PCM 编码)")
+            else:
+                if audio_codec == "opus" and not HAS_OPUS:
+                    logger.warning("[MIC] OPUS 不可用，回退到 PCM")
+                    self.audio_codec = "pcm"
+                logger.info("[MIC] 🎙️ 麦克风已初始化 (%s 编码)", self.audio_codec.upper())
+                
             logger.info("[MIC] 💡 按住空格键开始录音，松开结束录音")
         except Exception as e:
             logger.error("[MIC] 麦克风初始化失败: %s", str(e))
@@ -113,11 +185,20 @@ class Microphone:
         while self.is_recording and self._running:
             try:
                 if self.stream and self.stream.is_active():
-                    # 读取音频数据
-                    data = self.stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                    # 读取音频数据 (PCM)
+                    pcm_data = self.stream.read(CHUNK_SIZE, exception_on_overflow=False)
                     
-                    if data and self.ws:
-                        self._send_audio_frame(data)
+                    if pcm_data and self.ws:
+                        # 根据配置选择编码方式
+                        if self.audio_codec == "opus" and self.opus_encoder:
+                            try:
+                                opus_data = self.opus_encoder.encode(pcm_data, CHUNK_SIZE)
+                                self._send_audio_frame(opus_data)
+                            except Exception as e:
+                                logger.error("[MIC] OPUS 编码失败: %s", str(e))
+                        else:
+                            # 使用 PCM 格式
+                            self._send_audio_frame(pcm_data)
             except Exception as e:
                 if self.is_recording:
                     logger.error("[MIC] 录音错误: %s", str(e))

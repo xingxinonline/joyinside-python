@@ -1,8 +1,13 @@
 # -*- coding: utf-8 -*-
 
 """
-语音对话示例 - 支持实时语音对话
+语音对话示例 - 支持实时语音对话 (OPUS 格式)
 参考API文档：https://joyinside.jdcloud.com/docs/#/zh-cn/realtimeVoiceChat/voiceChat
+
+音频格式：OPUS
+- 上行：OPUS 编码，16kHz，单声道，60ms 帧
+- 下行：OPUS 编码，16kHz，单声道，60ms 帧
+- OPUS 格式相比 PCM 大幅减少带宽占用
 
 使用方法：
 - 按住空格键：开始录音（如果正在播放会打断播放）
@@ -16,8 +21,61 @@ import uuid
 import websocket
 import sys
 import os
+import platform
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 获取项目根目录
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(PROJECT_ROOT)
+
+# 加载本地 libopus 库（在导入 opuslib 之前）
+def load_opus_library():
+    """加载本地 opus 动态库"""
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    
+    # 确定架构
+    if machine in ('x86_64', 'amd64', 'x64'):
+        arch = 'x64'
+    elif machine in ('aarch64', 'arm64'):
+        arch = 'arm64'
+    else:
+        arch = 'x64'  # 默认
+    
+    # 确定库路径
+    if system == 'windows':
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'win', arch, 'opus.dll')
+    elif system == 'darwin':
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'mac', arch, 'libopus.dylib')
+    else:  # linux
+        lib_path = os.path.join(PROJECT_ROOT, 'libs', 'libopus', 'linux', arch, 'libopus.so')
+    
+    if os.path.exists(lib_path):
+        # 将库所在目录添加到系统路径
+        lib_dir = os.path.dirname(lib_path)
+        if system == 'windows':
+            os.environ['PATH'] = lib_dir + os.pathsep + os.environ.get('PATH', '')
+            # Windows 还需要添加到 DLL 搜索路径
+            if hasattr(os, 'add_dll_directory'):
+                os.add_dll_directory(lib_dir)
+        else:
+            os.environ['LD_LIBRARY_PATH'] = lib_dir + os.pathsep + os.environ.get('LD_LIBRARY_PATH', '')
+        return lib_path
+    return None
+
+# 加载 opus 库
+opus_lib_path = load_opus_library()
+if opus_lib_path:
+    print(f"✅ 已加载 opus 库: {opus_lib_path}")
+
+# OPUS 编解码支持
+HAS_OPUS = False
+try:
+    import opuslib
+    HAS_OPUS = True
+    print("✅ OPUS 编解码库初始化成功")
+except Exception as e:
+    print(f"⚠️ OPUS 库加载失败: {e}")
+    print("💡 将使用 PCM 格式")
 from auth_token_demo import get_token
 from config import BOT_ID
 from joy_inside_py.api_config import URL_VOICE_CHAT
@@ -34,6 +92,9 @@ except ImportError:
     logger.error("请安装 pynput: pip install pynput")
     sys.exit(1)
 
+# 音频编码格式：优先使用 OPUS，不可用时回退到 PCM
+AUDIO_CODEC = "opus" if HAS_OPUS else "pcm"
+
 
 class WebsocketHandler:
     sessionId = BOT_ID + str(uuid.uuid4())
@@ -49,10 +110,10 @@ class WebsocketHandler:
     
     # 音频配置（从服务端获取或自定义）
     audio_config = {
-        "codec": "pcm",      # 输出编码: pcm/mp3/opus
-        "sample_rate": 16000, # 采样率
-        "channels": 1,        # 声道数
-        "bit": 16             # 位深
+        "codec": AUDIO_CODEC,  # 输出编码: pcm/mp3/opus
+        "sample_rate": 16000,  # 采样率
+        "channels": 1,         # 声道数
+        "bit": 16              # 位深
     }
 
     def start(self, uid):
@@ -81,42 +142,71 @@ class WebsocketHandler:
         self.ws.run_forever()
 
     def on_open(self, ws):
-        # 发送音频配置（使用 PCM 格式，流式播放更流畅）
+        # 发送音频配置
         self._send_audio_config(ws)
         
         # 开始发送心跳
         threading.Thread(target=ping, args=(ws, self.uid), daemon=True).start()
         
-        # 初始化麦克风
-        self.microphone.start(ws, self.uid)
+        # 初始化麦克风（传递音频编码格式）
+        self.microphone.start(ws, self.uid, audio_codec=AUDIO_CODEC)
         
         # 启动键盘监听
         self._start_keyboard_listener()
         
         logger.info("=" * 50)
-        logger.info("🎙️  语音对话已就绪")
+        logger.info("🎙️  语音对话已就绪 (音频格式: %s)", AUDIO_CODEC.upper())
         logger.info("💡 按住空格键说话，松开发送")
         logger.info("💡 按 Esc 退出（会保存录制的音频）")
         logger.info("=" * 50)
         
     def _send_audio_config(self, ws):
-        """发送音频配置，设置输出为 PCM 格式"""
+        """发送音频配置，根据 AUDIO_CODEC 设置上下行格式"""
+        if AUDIO_CODEC == "opus":
+            input_config = {
+                "codec": "opus",
+                "sampleRate": "16000",
+                "frameSize": "1920"  # opus 帧字节数 (960 samples * 2 bytes)
+            }
+            output_config = {
+                "codec": "opus",
+                "sampleRate": "16000",
+                "frameSizeMs": "60"
+            }
+            config_desc = "OPUS/16kHz/60ms"
+        else:
+            input_config = {
+                "codec": "pcm",
+                "sampleRate": "16000"
+            }
+            output_config = {
+                "codec": "pcm",
+                "sampleRate": "16000",
+                "frameSizeMs": "60"
+            }
+            config_desc = "PCM/16kHz/60ms"
+            
         config = {
             "mid": str(uuid.uuid4()),
-            "contentType": "CONFIG",
+            "contentType": "EVENT",
+            "uid": self.uid,
             "content": {
-                "audio": {
-                    "output": {
-                        "codec": "pcm",          # PCM 格式，无头信息，适合流式播放
-                        "sampleRate": "16000",   # 采样率 16kHz
-                        "frameSizeMs": "60"      # 每帧 60ms
+                "eventType": "CLIENT_VOICE_CHAT_UPDATE",
+                "eventData": {
+                    "audio": {
+                        "binary": False,
+                        "input": input_config,
+                        "output": output_config,
+                        "timbre": {
+                            "voiceSpeed": 1.0,
+                            "voiceVolume": 1.0
+                        }
                     }
                 }
-            },
-            "uid": self.uid
+            }
         }
         ws.send(json.dumps(config))
-        logger.info("[CONFIG] 📤 已发送音频配置: 输出格式=PCM, 采样率=16000")
+        logger.info("[CONFIG] 📤 已发送音频配置: 输入=%s, 输出=%s", config_desc, config_desc)
         
     def _start_keyboard_listener(self):
         """启动键盘监听"""
@@ -211,19 +301,24 @@ class WebsocketHandler:
                     # 服务端默认配置
                     event_data = content.get("eventData", {})
                     tts_config = event_data.get("tts", {})
-                    self.audio_config["codec"] = tts_config.get("aue", "mp3")
+                    timbre = event_data.get("timbre", {})
+                    
+                    server_codec = tts_config.get("aue", "mp3")
                     self.audio_config["sample_rate"] = int(tts_config.get("sr", "16000"))
                     self.audio_config["channels"] = tts_config.get("channels", 1)
                     self.audio_config["bit"] = tts_config.get("bit", 16)
                     
-                    logger.info("[EVENT] ⚙️ 服务端配置: 格式=%s, 采样率=%s, 声道=%d, 位深=%d", 
-                               self.audio_config["codec"], 
-                               self.audio_config["sample_rate"],
-                               self.audio_config["channels"],
-                               self.audio_config["bit"])
+                    voice_name = timbre.get("voiceName", "默认")
+                    voice_speed = timbre.get("voiceSpeed", 1.0)
                     
-                    # 如果不是 PCM，发送配置请求切换为 PCM
-                    if self.audio_config["codec"] != "pcm":
+                    logger.info("[EVENT] ⚙️ 服务端配置: 格式=%s, 采样率=%s, 音色=%s, 语速=%.1f", 
+                               server_codec, 
+                               self.audio_config["sample_rate"],
+                               voice_name,
+                               voice_speed)
+                    
+                    # 如果服务端格式与目标格式不同，发送配置请求
+                    if server_codec != AUDIO_CODEC:
                         self._send_audio_config(ws)
                         
                 elif event_type == "SERVER_VOICE_CHAT_UPDATED":
