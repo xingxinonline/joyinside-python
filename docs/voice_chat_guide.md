@@ -614,7 +614,10 @@ TTS 合成的音频数据。
 
 ### 完整的语音对话客户端
 
-参考 [websocket_voice_chat_demo.py](../examples/websocket_voice_chat_demo.py)
+| 示例文件                                                                           | 模式         | 说明                                |
+| ---------------------------------------------------------------------------------- | ------------ | ----------------------------------- |
+| [websocket_voice_chat_demo.py](../examples/websocket_voice_chat_demo.py)           | 手动模式     | 按住空格键说话，松开发送            |
+| [websocket_free_voice_chat_demo.py](../examples/websocket_free_voice_chat_demo.py) | 自由对话模式 | 云端 VAD 自动检测语音，无需手动控制 |
 
 ### 核心模块
 
