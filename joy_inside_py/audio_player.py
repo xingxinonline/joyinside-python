@@ -46,6 +46,7 @@ class AudioPlayer:
         self.mp3_chunks_lock = threading.Lock()
         self.mp3_pending = threading.Event()   # 有待解码的 MP3 数据
         self.mp3_finish = threading.Event()    # 当前句子的 MP3 已收完
+        self.mp3_first_chunk_time = None       # 首个分片到达时间
         
         self.play_thread = None
         self.decode_thread = None
@@ -62,6 +63,7 @@ class AudioPlayer:
         # 清空 MP3 分片
         with self.mp3_chunks_lock:
             self.mp3_chunks = []
+            self.mp3_first_chunk_time = None
         
         try:
             self.audio = pyaudio.PyAudio()
@@ -70,7 +72,7 @@ class AudioPlayer:
                 channels=self.channels,
                 rate=self.sample_rate,
                 output=True,
-                frames_per_buffer=2048
+                frames_per_buffer=4096  # 增大缓冲区，减少卡顿
             )
             
             # 启动播放线程
@@ -129,6 +131,8 @@ class AudioPlayer:
             elif audio_format == "mp3":
                 # MP3 累积分片，等待批量解码
                 with self.mp3_chunks_lock:
+                    if not self.mp3_chunks:
+                        self.mp3_first_chunk_time = time.time()  # 记录首个分片时间
                     self.mp3_chunks.append(audio_data)
                 self.mp3_pending.set()  # 通知解码线程有新数据
             else:
@@ -144,8 +148,8 @@ class AudioPlayer:
             return
             
         while not self._stop_event.is_set():
-            # 等待有数据或 finish 信号
-            self.mp3_pending.wait(timeout=0.1)
+            # 等待有数据或 finish 信号（缩短等待时间）
+            self.mp3_pending.wait(timeout=0.02)
             
             if self._stop_event.is_set():
                 break
@@ -154,6 +158,7 @@ class AudioPlayer:
             if self._interrupted.is_set():
                 with self.mp3_chunks_lock:
                     self.mp3_chunks = []
+                    self.mp3_first_chunk_time = None
                 self.mp3_pending.clear()
                 self.mp3_finish.clear()
                 continue
@@ -164,11 +169,19 @@ class AudioPlayer:
             
             with self.mp3_chunks_lock:
                 total_size = sum(len(c) for c in self.mp3_chunks)
-                # 累积超过 20KB 或收到 finish 信号时解码
-                if total_size >= 20000 or (self.mp3_finish.is_set() and self.mp3_chunks):
-                    should_decode = True
-                    chunks_to_decode = self.mp3_chunks[:]
-                    self.mp3_chunks = []
+                time_elapsed = 0
+                if self.mp3_first_chunk_time:
+                    time_elapsed = time.time() - self.mp3_first_chunk_time
+                
+                # 解码条件：累积超过 4KB 或等待超过 150ms 或收到 finish 信号
+                if (total_size >= 4000 or 
+                    time_elapsed >= 0.15 or 
+                    (self.mp3_finish.is_set() and self.mp3_chunks)):
+                    if self.mp3_chunks:
+                        should_decode = True
+                        chunks_to_decode = self.mp3_chunks[:]
+                        self.mp3_chunks = []
+                        self.mp3_first_chunk_time = None
                     
             if should_decode and chunks_to_decode:
                 self._decode_mp3_chunks(chunks_to_decode)
@@ -213,11 +226,11 @@ class AudioPlayer:
                     self._interrupted.clear()
                     continue
                     
-                # 从队列获取数据
-                pcm_data = self.pcm_queue.get(timeout=0.1)
+                # 从队列获取数据（缩短等待时间）
+                pcm_data = self.pcm_queue.get(timeout=0.02)
                 
                 # 写入音频流（分块写入，支持打断）
-                chunk_size = 2048 * self.sample_width * self.channels
+                chunk_size = 4096 * self.sample_width * self.channels  # 增大块大小
                 offset = 0
                 
                 while offset < len(pcm_data) and not self._stop_event.is_set():
@@ -248,6 +261,7 @@ class AudioPlayer:
         # 清空 MP3 分片
         with self.mp3_chunks_lock:
             self.mp3_chunks = []
+            self.mp3_first_chunk_time = None
         self.mp3_finish.clear()
         
         # 清空 PCM 队列
