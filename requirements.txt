@@ -1,0 +1,20 @@
+# JoyInside Python SDK 依赖
+
+# HTTP 请求
+requests>=2.32.0
+
+# WebSocket 通信
+websocket-client>=1.9.0
+
+# 环境变量
+python-dotenv>=1.0.0
+
+# 音频播放
+PyAudio>=0.2.14
+pydub>=0.25.1
+
+# Python 3.13+ 兼容 (audioop 替代)
+audioop-lts>=0.2.2
+
+# 键盘监听
+pynput>=1.8.0
